@@ -1,0 +1,11 @@
+<resources>
+  <style name="BurkTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <item name="android:fontFamily">sans</item>
+    <item name="android:windowLightStatusBar">true</item>
+    <item name="android:statusBarColor">#F7FCFA</item>
+    <item name="android:navigationBarColor">#F7FCFA</item>
+    <item name="android:windowLightNavigationBar">true</item>
+    <item name="android:colorAccent">#00876C</item>
+    <item name="android:windowBackground">#F7FCFA</item>
+  </style>
+</resources>
