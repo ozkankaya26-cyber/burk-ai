@@ -21,6 +21,14 @@ public final class Main extends Activity {
   static final int DARK=0xff16312b, MUTED=0xff536760, GREEN=0xff00876c, LINE=0xffdce8e2;
   final Handler ui=new Handler(Looper.getMainLooper());
   final ExecutorService files=Executors.newSingleThreadExecutor();
+  final ExecutorService webWorker=Executors.newSingleThreadExecutor();
+  java.util.concurrent.Future<?> webTask;
+  boolean activeWeb;
+  Flux.Result latestImage,pendingSave;
+  ImageView latestPreview;
+  static final int SAVE_IMAGE=106;
+  static final String FLUX_FIELD="flux";
+  static final String FLUX_DASH="https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fai%2Fworkers-ai";
   final ArrayDeque<String[]> history=new ArrayDeque<>();
   LinearLayout bubbles; ScrollView scroll; View landing; EditText draft;
   TextView status,send,voice,setup,modelName,current,attachmentLabel; Eyes eyes;
@@ -37,7 +45,7 @@ public final class Main extends Activity {
   TextToSpeech tts;
   final Runnable watchdog=this::watchdog;
   final ServiceConnection connection=new ServiceConnection(){
-    public void onServiceConnected(ComponentName n,IBinder b){remote=new Messenger(b);if(active!=0)kick();}
+    public void onServiceConnected(ComponentName n,IBinder b){remote=new Messenger(b);if(active!=0&&!activeWeb)kick();}
     public void onServiceDisconnected(ComponentName n){lost();}
     public void onBindingDied(ComponentName n){lost();}
     public void onNullBinding(ComponentName n){lost();}
@@ -87,7 +95,7 @@ public final class Main extends Activity {
     LinearLayout welcome=column();welcome.setGravity(Gravity.CENTER);welcome.setPadding(d(25),d(12),d(25),d(16));landing=welcome;
     TextView h=label("Aklında ne var?",25,DARK);h.setTypeface(Typeface.DEFAULT,Typeface.BOLD);h.setGravity(Gravity.CENTER);
     welcome.addView(h,new LinearLayout.LayoutParams(-1,-2));
-    TextView sub=label("Sorunu yaz, konuş ya da fotoğraf veya video ekle.",14,MUTED);sub.setGravity(Gravity.CENTER);sub.setPadding(0,d(9),0,d(16));
+    TextView sub=label("Sor, webde araştır veya fotoğraf ya da video ekle.",14,MUTED);sub.setGravity(Gravity.CENTER);sub.setPadding(0,d(9),0,d(16));
     welcome.addView(sub,new LinearLayout.LayoutParams(-1,-2));
     LinearLayout cards=column();cards.setBackground(plate(0xfff1f6f3,19));cards.setClipToOutline(true);
     for(String prompt:new String[]{"Kısa, nazik bir teşekkür notu yaz.","Yağmur nasıl oluşur?","Hafta sonu için üç etkinlik öner."}){
@@ -119,14 +127,24 @@ public final class Main extends Activity {
     send=control("➤","Mesajı gönder",()->{if(active==0)submit();else stop();});send.setTextColor(-1);send.setTextSize(22);
     send.setBackground(new RippleDrawable(ColorStateList.valueOf(0x66ffffff),plate(GREEN,25),null));
     LinearLayout.LayoutParams s=new LinearLayout.LayoutParams(d(49),d(49));s.leftMargin=d(8);composer.addView(send,s);
-    root.addView(composer);root.setFocusableInTouchMode(true);root.requestFocus();idle();
+    root.addView(composer);
+    TextView research=control("⌕  Webde araştır","Webde araştır",()->startWeb(draft.getText().toString().trim()));
+    research.setTextColor(GREEN);
+    LinearLayout actions=row();
+    actions.addView(research,new LinearLayout.LayoutParams(0,d(48),1));
+    TextView youtube=control("▶  YouTube","YouTube araması",()->openYouTube(draft.getText().toString().trim()));
+    youtube.setTextColor(0xffb52630);actions.addView(youtube,new LinearLayout.LayoutParams(0,d(48),1));
+    TextView image=control("Görsel üret","FLUX ile görsel üret",()->startFlux(draft.getText().toString().trim()));
+    image.setTextColor(0xff374cb0);actions.addView(image,new LinearLayout.LayoutParams(0,d(48),1));
+    root.addView(actions,new LinearLayout.LayoutParams(-1,d(48)));
+    root.setFocusableInTouchMode(true);root.requestFocus();idle();
   }
   void setStatus(String s,boolean busy){status.setText(s);eyes.busy=busy;eyes.invalidate();}
   void idle(){setup.setVisibility(!download&&!ModelFile.ready(this)?View.VISIBLE:View.GONE);
     setStatus(download?"Model indiriliyor":ModelFile.ready(this)?"Hazır":"Model henüz indirilmedi",download);
     send.setText("➤");send.setContentDescription("Mesajı gönder");}
   void settings(){
-    String[] opts={"Yazı modeli / indirme","Fotoğraf ve video modeli / indirme","Türkçe ses ayarları","Çevrimdışı ses testi","Gemma kullanım koşulları"};
+    String[] opts={"Yazı modeli / indirme","Fotoğraf ve video modeli / indirme","Türkçe ses ayarları","Çevrimdışı ses testi","Gemma kullanım koşulları","Web araştırması / Tavily anahtarı","Görsel üretimi / Cloudflare"};
     new AlertDialog.Builder(this).setTitle("Burk ayarları").setItems(opts,(a,i)->{
       if(i==0){if(!ModelFile.ready(this))offerModel(false);else new AlertDialog.Builder(this).setTitle("Gemma 3 1B")
         .setMessage("Model cihazda hazır. Gemma küçük bir modeldir ve bazen yanlış cevap verebilir. Yeniden indirmek yaklaşık 806 MB veri kullanır.").setPositiveButton("Yeniden indir",(x,y)->offerModel(true)).setNegativeButton("Kapat",null).show();}
@@ -134,7 +152,211 @@ public final class Main extends Activity {
       if(i==2)voiceSettings();
       if(i==3){if(ttsReady){tts.stop();tts.speak("Merhaba, ben Burk.",TextToSpeech.QUEUE_FLUSH,null,"test");}else missingVoice();}
       if(i==4)link("https://ai.google.dev/gemma/terms");
+      if(i==5)webSettings();
+      if(i==6)fluxSettings();
     }).setNegativeButton("Kapat",null).show();
+  }
+  void webSettings(){
+    EditText key=new EditText(this);
+    key.setSingleLine(true);key.setHint(WebKey.configured(this)?"Yeni anahtar (kayıtlı anahtar gizli)":"Tavily API anahtarı");
+    key.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    if(Build.VERSION.SDK_INT>=26)key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+    LinearLayout box=column();box.setPadding(d(21),0,d(21),0);box.addView(key);
+    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Web araştırması")
+      .setMessage("Tavily anahtarı genel webi açar. Anahtar yoksa yalnızca Crossref akademik dizini aranır. Sadece gönderdiğin araştırma ifadesi sağlayıcıya iletilir.")
+      .setView(box).setNeutralButton("Tavily hesabını aç",(a,b)->link("https://app.tavily.com/"))
+      .setNegativeButton(WebKey.configured(this)?"Anahtarı kaldır":"Kapat",WebKey.configured(this)?(a,b)->{
+        new AlertDialog.Builder(this).setMessage("Tavily anahtarı cihazdan kaldırılsın mı?").setNegativeButton("Vazgeç",null)
+          .setPositiveButton("Kaldır",(x,y)->saveWebKey("")).show();
+      }:null)
+      .setPositiveButton("Kaydet",null).create();
+    dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(w->{
+      String value=key.getText().toString().trim();
+      if(!value.matches("tvly-[A-Za-z0-9_-]{10,200}")){key.setError("Tavily’den aldığın API anahtarını gir.");return;}
+      key.setText("");dialog.dismiss();saveWebKey(value);
+    }));
+    dialog.show();
+  }
+  void saveWebKey(String value){
+    webWorker.execute(()->{
+      try{WebKey.put(this,value);ui.post(()->{if(!dead)toast(value.isEmpty()?"Anahtar kaldırıldı.":"Anahtar bu cihazda kaydedildi.");});}
+      catch(Exception e){ui.post(()->{if(!dead)toast("Anahtar güvenli olarak kaydedilemedi.");});}
+    });
+  }
+  void startWeb(String q){
+    if(active!=0){toast("Önce mevcut yanıtı durdur veya bitmesini bekle.");return;}
+    if(selection!=null){toast("Web araştırması yalnızca yazdığın konuyu arar. Önce eki kaldır.");return;}
+    if(q.length()<3||q.length()>300){toast("Araştırma konusunu 3–300 karakterle yaz.");return;}
+    if(!getPreferences(0).getBoolean("web_query_notice",false)){
+      new AlertDialog.Builder(this).setTitle("İnternette araştır")
+        .setMessage("Bu özellik yalnızca yazdığın araştırma konusunu Tavily’ye veya Crossref’e gönderir. Sohbet geçmişin ve eklerin gönderilmez.")
+        .setNegativeButton("Vazgeç",null).setPositiveButton("Ara",(a,b)->{
+          getPreferences(0).edit().putBoolean("web_query_notice",true).apply();startWeb(q);
+        }).show();return;
+    }
+    if(tts!=null)tts.stop();
+    question=q;visible="";spokenAt=0;currentSpoken=false;voiceNotice=false;stopped=false;
+    active=++counter;activeWeb=true;activeMedia=false;mediaDecode=false;int id=active;
+    draft.setText("");((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(draft.getWindowToken(),0);
+    landing.setVisibility(View.GONE);scroll.setVisibility(View.VISIBLE);
+    bubble(q,true);current=bubble("Kaynaklar aranıyor…",false);bottom();send.setText("■");send.setContentDescription("Araştırmayı durdur");
+    setStatus("Webde araştırıyor",true);
+    webTask=webWorker.submit(()->{
+      try{
+        String key=WebKey.get(this);
+        WebSearch.Report report=WebSearch.run(q,key);
+        ui.post(()->{if(!dead&&id==active&&activeWeb)showWeb(report);});
+      }catch(Exception e){
+        String message=e instanceof java.io.IOException?e.getMessage():null;
+        ui.post(()->{if(!dead&&id==active&&activeWeb)finishWeb(message==null?"Araştırma tamamlanamadı. İnterneti ve Web araştırması ayarını kontrol et.":message);});
+      }
+    });
+  }
+  void finishWeb(String message){
+    if(current!=null)current.setText(message);active=0;activeWeb=false;webTask=null;bottom();idle();
+  }
+  void showWeb(WebSearch.Report r){
+    String title=r.academic?"Akademik dizin · Crossref":"Web araştırması · Tavily";
+    String note=r.note.isEmpty()?"":"\n"+r.note;
+    String hint=r.academic?"\nGenel web için Ayarlar → Web araştırması bölümünden Tavily anahtarı ekleyebilirsin.":"";
+    if(r.hits.isEmpty()){finishWeb(title+note+"\nKonuyla yeterince eşleşen bir sonuç bulamadım. Tam adı tırnak içine almayı veya il/ilçe eklemeyi dene."+hint);return;}
+    Set<String> hosts=new HashSet<>();for(WebSearch.Hit hit:r.hits)hosts.add(hit.host);
+    finishWeb(title+note+"\n"+r.hits.size()+" ilgili sonuç bulundu."+
+      (hosts.size()<2?" Bağımsız ikinci bir kaynak bulunamadı.":"")+
+      " Aşağıda kaynaklardan alınan bölümler var; bunlar doğrulanmış iddialar değildir."+hint);
+    int i=0;
+    for(WebSearch.Hit h:r.hits){
+      bubble("["+(++i)+"] "+h.title+(h.snippet.isEmpty()?"":"\n\n"+h.snippet),false);
+      TextView source=control("Kaynağı aç · "+h.host,"Kaynağı aç: "+h.title,()->link(h.url));source.setTextColor(GREEN);
+      bubbles.addView(source,new LinearLayout.LayoutParams(-1,-2));
+    }
+    bottom();
+  }
+  void launchYouTube(String url){
+    Intent view=new Intent(Intent.ACTION_VIEW,Uri.parse(url));view.setPackage(YouTube.APP);
+    try{startActivity(view);}catch(ActivityNotFoundException|SecurityException e){link(url);}
+  }
+  void openYouTube(String raw){
+    if(active!=0){toast("Önce mevcut yanıtı durdur veya bitmesini bekle.");return;}
+    if(raw.length()>300){toast("Bir şarkı veya kanal adı yaz (en fazla 300 karakter).");return;}
+    if(selection!=null){toast("YouTube araması ek dosyaları kullanmaz. Önce eki kaldır.");return;}
+    YouTube.Command cmd=YouTube.parse(raw);
+    String fallback=YouTube.fallback(cmd);
+    if(cmd.q.isEmpty()||!fallback.startsWith(YouTube.HOME+"results?")){
+      if(!raw.isEmpty())draft.setText("");launchYouTube(fallback);return;
+    }
+    if(!WebKey.configured(this)||!getPreferences(0).getBoolean("web_query_notice",false)){
+      draft.setText("");launchYouTube(fallback);return;
+    }
+    if(tts!=null)tts.stop();
+    question=raw;active=++counter;activeWeb=true;activeMedia=false;mediaDecode=false;stopped=false;int id=active;
+    draft.setText("");((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(draft.getWindowToken(),0);
+    landing.setVisibility(View.GONE);scroll.setVisibility(View.VISIBLE);
+    bubble(raw,true);current=bubble("YouTube’da aranıyor…",false);bottom();
+    send.setText("■");send.setContentDescription("YouTube aramasını durdur");setStatus("YouTube’da arıyor",true);
+    webTask=webWorker.submit(()->{
+      String match="";
+      try{match=YouTube.lookup(cmd,WebKey.get(this));}catch(Exception e){/* Show real YouTube results instead. */}
+      final String direct=match;
+      ui.post(()->{if(dead||id!=active||!activeWeb)return;
+        finishWeb(direct.isEmpty()?"Net bir eşleşme seçemedim. YouTube arama sonuçları açılıyor.":"Eşleşen YouTube bağlantısı açılıyor.");
+        launchYouTube(direct.isEmpty()?fallback:direct);
+      });
+    });
+  }
+  void fluxSettings(){
+    boolean configured=WebKey.configured(this,FLUX_FIELD);
+    EditText account=new EditText(this);account.setSingleLine(true);account.setHint("Cloudflare Account ID");
+    account.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+    EditText token=new EditText(this);token.setSingleLine(true);token.setHint("Workers AI API anahtarı");
+    token.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    if(Build.VERSION.SDK_INT>=26){account.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);}
+    LinearLayout box=column();box.setPadding(d(21),0,d(21),0);box.addView(account);box.addView(token);
+    AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Görsel üretimi · FLUX")
+      .setMessage((configured?"Bağlantı bilgileri kayıtlı. ":"")+"Cloudflare Workers Free hesabında Workers AI → Use REST API bölümündeki Account ID ve API anahtarını gir. Ücretli plana geçme.")
+      .setView(box).setNeutralButton("Cloudflare’ı aç",(x,y)->link(FLUX_DASH))
+      .setNegativeButton(configured?"Bağlantıyı kaldır":"Kapat",configured?(x,y)->new AlertDialog.Builder(this)
+        .setMessage("Cloudflare bağlantı bilgileri telefondan silinsin mi?").setNegativeButton("Vazgeç",null)
+        .setPositiveButton("Sil",(d,b)->saveFluxCredential("")).show():null).setPositiveButton("Kaydet",null).create();
+    dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(w->{
+      String a=account.getText().toString().trim(),k=token.getText().toString().trim();
+      if(!Flux.accountOK(a)){account.setError("32 karakterli Account ID’yi gir.");return;}
+      if(!Flux.tokenOK(k)){token.setError("Cloudflare’ın Workers AI API anahtarını gir.");return;}
+      token.setText("");dialog.dismiss();saveFluxCredential(a+":"+k);
+    }));
+    dialog.show();
+
+  }
+  void saveFluxCredential(String pair){
+    webWorker.execute(()->{
+      try{WebKey.put(this,FLUX_FIELD,pair);ui.post(()->{if(!dead)toast(pair.isEmpty()?"Bağlantı bilgileri silindi.":"Bağlantı bilgileri bu telefonda saklandı.");});}
+      catch(Exception e){ui.post(()->{if(!dead)toast("Bağlantı bilgileri güvenli olarak kaydedilemedi.");});}
+    });
+  }
+  void startFlux(String raw){
+    if(active!=0){toast("Önce mevcut işlemin bitmesini bekle veya durdur.");return;}
+    if(selection!=null){toast("FLUX burada yalnızca yazıdan görsel üretir. Önce eki kaldır.");return;}
+    if(!WebKey.configured(this,FLUX_FIELD)){fluxSettings();return;}
+    String prompt=Flux.prompt(raw);
+    if(prompt.isEmpty()||prompt.length()>1000){toast("Ne çizmesini istediğini 1–1000 karakterle yaz.");return;}
+    if(!getPreferences(0).getBoolean("flux_consent",false)){
+      new AlertDialog.Builder(this).setTitle("Tarif Cloudflare’a gönderilecek")
+        .setMessage("Yalnızca yazdığın görsel tarifi gönderilir; ekler ve sohbet geçmişi gönderilmez. Workers Free kullan.")
+        .setNegativeButton("Vazgeç",null).setPositiveButton("Görsel üret",(x,y)->{
+         getPreferences(0).edit().putBoolean("flux_consent",true).apply();startFlux(raw);
+        }).show();return;
+    }
+    if(tts!=null)tts.stop();
+    question=raw;active=++counter;activeWeb=true;activeMedia=false;mediaDecode=false;stopped=false;int id=active;
+    draft.setText("");((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(draft.getWindowToken(),0);
+    landing.setVisibility(View.GONE);scroll.setVisibility(View.VISIBLE);bubble(prompt,true);
+    current=bubble("FLUX görseli üretiyor…",false);bottom();
+    send.setText("■");send.setContentDescription("Görsel üretimini durdur");setStatus("Görsel üretiyor",true);
+    webTask=webWorker.submit(()->{
+      try{
+        String[] pair=WebKey.get(this,FLUX_FIELD).split(":",2);
+        if(pair.length!=2)throw new IllegalStateException();
+        Flux.Result result=Flux.generate(pair[0],pair[1],prompt);
+        BitmapFactory.Options opts=new BitmapFactory.Options();opts.inJustDecodeBounds=true;
+        BitmapFactory.decodeByteArray(result.data,0,result.data.length,opts);
+        if(opts.outWidth<1||opts.outHeight<1||opts.outWidth>8192||opts.outHeight>8192)
+          throw new java.io.IOException("Cloudflare’dan gelen görsel okunamadı.");
+        opts.inJustDecodeBounds=false;opts.inSampleSize=1;
+        while(Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize>1024)opts.inSampleSize*=2;
+        Bitmap bitmap=BitmapFactory.decodeByteArray(result.data,0,result.data.length,opts);
+        if(bitmap==null)throw new java.io.IOException("Cloudflare’dan gelen görsel okunamadı.");
+        ui.post(()->{if(!dead&&id==active&&activeWeb)showFlux(result,bitmap);else bitmap.recycle();});
+      }catch(Exception e){
+        String msg;
+        if(e instanceof java.net.SocketTimeoutException)msg="Cloudflare zamanında yanıt vermedi. Tekrar dene.";
+        else if(e instanceof java.net.UnknownHostException||e instanceof javax.net.ssl.SSLException)msg="Cloudflare’a bağlanamadım. İnterneti kontrol et.";
+        else if(e instanceof java.io.IOException && e.getMessage()!=null && e.getMessage().matches("^(?:Cloudflare|Görsel|Önce|Yanıt).*"))
+          msg=e.getMessage();
+        else msg="Görsel üretilemedi. İnterneti ve Cloudflare ayarlarını kontrol et.";
+        ui.post(()->{if(!dead&&id==active&&activeWeb)finishWeb(msg);});
+      }
+    });
+  }
+  void showFlux(Flux.Result result,Bitmap bitmap){
+    finishWeb("FLUX ile üretildi.");
+    if(latestPreview!=null)bubbles.removeView(latestPreview);
+    latestImage=result;
+    ImageView preview=new ImageView(this);preview.setImageBitmap(bitmap);preview.setAdjustViewBounds(true);
+    preview.setContentDescription("FLUX ile üretilen görsel. Kaydetmek için dokun.");
+    preview.setOnClickListener(v->saveFluxImage());
+    latestPreview=preview;bubbles.addView(preview,new LinearLayout.LayoutParams(-1,-2));
+    TextView save=control("Görseli kaydet","Oluşturulan son görseli kaydet",this::saveFluxImage);
+    for(int i=bubbles.getChildCount()-1;i>=0;i--){
+      View v=bubbles.getChildAt(i);
+      if("lastFluxSave".equals(v.getTag()))bubbles.removeViewAt(i);
+    }
+    save.setTag("lastFluxSave");bubbles.addView(save,new LinearLayout.LayoutParams(-1,-2));bottom();
+  }
+  void saveFluxImage(){
+    if(latestImage==null)return;
+    pendingSave=latestImage;Intent out=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+      .setType(latestImage.mime).putExtra(Intent.EXTRA_TITLE,"Burk_FLUX_"+System.currentTimeMillis()+(latestImage.mime.equals("image/png")?".png":".jpg"));
+    try{startActivityForResult(out,SAVE_IMAGE);}catch(ActivityNotFoundException e){pendingSave=null;toast("Dosya kaydetme ekranı açılamadı.");}
   }
   void link(String url){try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(ActivityNotFoundException e){toast("Bağlantıyı açacak tarayıcı bulunamadı.");}}
   void offerModel(boolean replace){
@@ -184,6 +406,18 @@ public final class Main extends Activity {
   }
   @Override protected void onActivityResult(int req,int res,Intent data){
     super.onActivityResult(req,res,data);
+    if(req==SAVE_IMAGE){
+      Flux.Result result=pendingSave;pendingSave=null;
+      if(res==RESULT_OK&&data!=null&&data.getData()!=null&&result!=null){
+        Uri target=data.getData();files.execute(()->{
+          try(java.io.OutputStream out=getContentResolver().openOutputStream(target,"w")){
+            if(out==null)throw new java.io.IOException();out.write(result.data);
+            ui.post(()->{if(!dead)toast("Görsel kaydedildi.");});
+          }catch(Exception e){ui.post(()->{if(!dead)toast("Görsel kaydedilemedi.");});}
+        });
+      }
+      return;
+    }
     if(req==107&&res==RESULT_OK&&data!=null&&data.getData()!=null){
       Uri candidate=data.getData();
       String type=getContentResolver().getType(candidate);
@@ -202,7 +436,7 @@ public final class Main extends Activity {
       .setMessage("Bu ekrandaki sohbet temizlenir.")
       .setNegativeButton("Vazgeç",null).setPositiveButton("Yeni sohbet",(a,b)->{
         if(active!=0){stop();disconnect();if(active!=0)MediaInput.cleanup(mediaDir,active);active=0;ui.removeCallbacks(watchdog);}
-        if(tts!=null)tts.stop();history.clear();bubbles.removeAllViews();current=null;visible="";draft.setText("");selection=null;renderAttachment();
+        if(tts!=null)tts.stop();latestImage=null;latestPreview=null;history.clear();bubbles.removeAllViews();current=null;visible="";draft.setText("");selection=null;renderAttachment();
         landing.setVisibility(View.VISIBLE);scroll.setVisibility(View.GONE);idle();
       }).show();
   }
@@ -219,6 +453,9 @@ public final class Main extends Activity {
     Uri media=selection; boolean video=selectedVideo;
     String q=draft.getText().toString().trim();
     if(q.isEmpty()&&media==null){toast("Önce bir soru yaz veya ek seç.");return;}
+    if(media==null&&Flux.intent(q)){startFlux(q);return;}
+    if(media==null&&YouTube.looksLike(q)){openYouTube(q);return;}
+    if(media==null&&WebSearch.requested(q)){startWeb(q);return;}
     if(q.isEmpty())q=video?"Bu videodan seçilen karelerde ne görüyorsun?":"Bu fotoğrafta ne görüyorsun?";
     String identity=media==null?Identity.answer(q):null;
     if(identity!=null){
@@ -290,10 +527,11 @@ public final class Main extends Activity {
     }else b.putString("prompt",prompt());
     m.setData(b);post(m);}
   void post(Message m){try{if(remote!=null)remote.send(m);}catch(RemoteException e){lost();}}
-  void lost(){disconnect();if(active!=0)complete("Model beklenmedik şekilde durdu. Tekrar deneyebilirsin.",false);}
+  void lost(){disconnect();if(active!=0&&!activeWeb)complete("Model beklenmedik şekilde durdu. Tekrar deneyebilirsin.",false);}
   void disconnect(){remote=null;if(bound){bound=false;try{unbindService(connection);}catch(IllegalArgumentException ignored){}}}
   void stop(){
     if(active==0||stopped)return;
+    if(activeWeb){if(webTask!=null)webTask.cancel(true);finishWeb("Araştırma durduruldu.");return;}
     stopped=true;lastProgress=SystemClock.elapsedRealtime();setStatus("Durduruluyor",true);
     if(tts!=null)tts.stop();
     if(mediaDecode){complete("",true);return;}
@@ -368,7 +606,8 @@ public final class Main extends Activity {
   }
   @Override protected void onDestroy(){
     dead=true;
-    if(active!=0&&remote!=null)post(Message.obtain(null,ModelService.STOP,active,0));
+    if(webTask!=null)webTask.cancel(true);webWorker.shutdownNow();
+    if(active!=0&&!activeWeb&&remote!=null)post(Message.obtain(null,ModelService.STOP,active,0));
     ui.removeCallbacks(watchdog);disconnect();files.shutdown();
     if(tts!=null){tts.stop();tts.shutdown();}super.onDestroy();
   }
